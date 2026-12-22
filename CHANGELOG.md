@@ -31,6 +31,10 @@
 
 ## Added ⭐
 
+- Add the `unknown-sequences` feature and `Event::Sequence`. Complete CSI, OSC, DCS and APC
+  sequences that crossterm has no event of its own for, such as DECRPM, Secondary Device
+  Attributes, XTVERSION, OSC 11 colour replies and kitty graphics replies, are passed to the
+  program whole on Unix instead of being dropped or read as keystrokes (#834).
 - Add `KeyEvent::with_kind`, `KeyEvent::with_state` and `MouseEvent::new` so key and mouse
   events can be built without struct literals.
 - Implement `From<KeyEvent>` and `From<MouseEvent>` for `Event`, so synthetic events can be

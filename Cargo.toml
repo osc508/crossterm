@@ -46,6 +46,11 @@ serde = ["dep:serde", "bitflags/serde"]
 ## Enables raw file descriptor polling / selecting instead of mio.
 use-dev-tty = ["dep:filedescriptor", "rustix/process"]
 
+## Enables [`Event::Sequence`](event::Event::Sequence): CSI, OSC, DCS and APC sequences that crossterm
+## doesn't parse itself, such as replies to terminal queries, are passed to the program whole
+## instead of being dropped or read as keystrokes. Unix only.
+unknown-sequences = []
+
 ## Enables interacting with a host clipboard via [`clipboard`]
 osc52 = ["dep:base64"]
 
@@ -87,6 +92,10 @@ tokio = { version = "1.44", features = ["full"] }
 [[example]]
 name = "event-read"
 required-features = ["bracketed-paste", "events"]
+
+[[example]]
+name = "event-read-sequences"
+required-features = ["events", "unknown-sequences"]
 
 [[example]]
 name = "event-match-modifiers"

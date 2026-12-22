@@ -171,6 +171,8 @@ mod key_code;
 mod key_event;
 mod modifiers;
 mod mouse;
+#[cfg(feature = "unknown-sequences")]
+mod sequence;
 
 #[cfg(feature = "event-stream")]
 pub use stream::EventStream;
@@ -185,6 +187,8 @@ pub use key_code::{KeyCode, MediaKeyCode, ModifierKeyCode};
 pub use key_event::{KeyEvent, KeyEventKind, KeyEventState};
 pub use modifiers::KeyModifiers;
 pub use mouse::{MouseButton, MouseEvent, MouseEventKind};
+#[cfg(feature = "unknown-sequences")]
+pub use sequence::{Csi, Sequence};
 
 use crate::event::{filter::EventFilter, internal::InternalEvent};
 use std::time::Duration;
@@ -368,6 +372,11 @@ pub enum Event {
     /// A resize event with new dimensions after resize (columns, rows).
     /// **Note** that resize events can occur in batches.
     Resize(u16, u16),
+    /// A complete CSI, OSC, DCS or APC sequence that crossterm has no event of its own for, such as
+    /// a reply to a query the program sent. Only emitted with the `unknown-sequences` feature,
+    /// and only on Unix.
+    #[cfg(feature = "unknown-sequences")]
+    Sequence(Sequence),
 }
 
 impl_is_variant! {
@@ -379,6 +388,8 @@ impl_is_variant! {
         #[cfg(feature = "bracketed-paste")]
         Paste(..) => is_paste,
         Resize(..) => is_resize,
+        #[cfg(feature = "unknown-sequences")]
+        Sequence(..) => is_sequence,
     }
 }
 
@@ -572,6 +583,16 @@ impl Event {
     pub fn as_resize_event(&self) -> Option<(u16, u16)> {
         match self {
             Event::Resize(columns, rows) => Some((*columns, *rows)),
+            _ => None,
+        }
+    }
+
+    /// Returns the sequence if the event is an [`Event::Sequence`], otherwise `None`.
+    #[cfg(feature = "unknown-sequences")]
+    #[inline]
+    pub fn as_sequence(&self) -> Option<&Sequence> {
+        match self {
+            Event::Sequence(sequence) => Some(sequence),
             _ => None,
         }
     }

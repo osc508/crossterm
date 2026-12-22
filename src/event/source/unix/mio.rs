@@ -260,4 +260,19 @@ mod tests {
     fn test_key_that_cuts_a_csi_short_is_read(#[case] bytes: &[u8], #[case] expected: KeyEvent) {
         assert_eq!(events(bytes), [key(expected)]);
     }
+
+    #[cfg(feature = "unknown-sequences")]
+    #[rstest]
+    #[case::enter(b"\x1B]1\r", KeyCode::Enter.into())]
+    #[case::ctrl_c(
+        b"\x1BP1\x03",
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+    )]
+    #[case::arrow(b"\x1B_x\x1B[A", KeyCode::Up.into())]
+    fn test_key_that_cuts_a_string_sequence_short_is_read(
+        #[case] bytes: &[u8],
+        #[case] expected: KeyEvent,
+    ) {
+        assert_eq!(events(bytes), [key(expected)]);
+    }
 }
