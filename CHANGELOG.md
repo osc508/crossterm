@@ -31,6 +31,10 @@
 
 ## Added ⭐
 
+- Add the `unknown-sequences` feature and `Event::Sequence`. Complete CSI, OSC, DCS and APC
+  sequences that crossterm has no event of its own for, such as DECRPM, Secondary Device
+  Attributes, XTVERSION, OSC 11 colour replies and kitty graphics replies, are passed to the
+  program whole on Unix instead of being dropped or read as keystrokes (#834).
 - Add `KeyEvent::with_kind`, `KeyEvent::with_state` and `MouseEvent::new` so key and mouse
   events can be built without struct literals.
 - Implement `From<KeyEvent>` and `From<MouseEvent>` for `Event`, so synthetic events can be
@@ -44,6 +48,9 @@
 
 ## Fixed 🐛
 
+- Fix CSI sequences that start with `>` or `=`, such as Secondary Device Attributes replies, being
+  read as keystrokes on Unix, and a CSI sequence with a byte that can't belong to one swallowing the
+  input after it. A key press that cuts a sequence short, such as Enter or Ctrl+C, is now read.
 - Fix Shift+F1 to Shift+F12 and Shift+Delete being dropped on Unix in iTerm2 when
   `KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS` is enabled.
 - Fix `event::poll` failing with `EINVAL` on macOS when given a very long timeout, such as

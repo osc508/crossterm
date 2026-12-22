@@ -6,6 +6,8 @@ use crate::event::{
 };
 
 use crate::event::internal::InternalEvent;
+#[cfg(feature = "unknown-sequences")]
+use crate::event::{Csi, Sequence};
 
 // Event parsing
 //
@@ -21,6 +23,19 @@ use crate::event::internal::InternalEvent;
 
 fn could_not_parse_event_error() -> io::Error {
     io::Error::other("Could not parse an event.")
+}
+
+/// After [`parse_event`] failed, drops the rejected sequence from the buffer but keeps the input
+/// that cut it short, if any: a control character such as Enter or Ctrl-C, or the start of another
+/// escape sequence. Returns whether anything is left to parse.
+pub(crate) fn keep_interrupting_input(buffer: &mut Vec<u8>) -> bool {
+    let start = match buffer[..] {
+        [_, .., 0x00..=0x1F | 0x7F] => buffer.len() - 1,
+        [_, .., b'\x1B', _] => buffer.len() - 2,
+        _ => return false,
+    };
+    buffer.drain(..start);
+    true
 }
 
 pub(crate) fn parse_event(
@@ -79,6 +94,20 @@ pub(crate) fn parse_event(
                         }
                     }
                     b'[' => parse_csi(buffer),
+                    // `ESC ]`, `ESC P` and `ESC _` are also Alt+], Alt+Shift+P and Alt+_, so
+                    // they only start an OSC, DCS or APC when more follows in the same read: a
+                    // parameter byte for OSC and DCS, any printable character for APC (kitty's
+                    // graphics replies start `ESC _ G`).
+                    #[cfg(feature = "unknown-sequences")]
+                    b']' | b'P' | b'_' if buffer.len() == 2 && input_available => Ok(None),
+                    #[cfg(feature = "unknown-sequences")]
+                    b']' | b'P' if buffer.len() > 2 && matches!(buffer[2], 0x30..=0x3F) => {
+                        parse_string_sequence(buffer)
+                    }
+                    #[cfg(feature = "unknown-sequences")]
+                    b'_' if buffer.len() > 2 && matches!(buffer[2], 0x20..=0x7E) => {
+                        parse_string_sequence(buffer)
+                    }
                     b'\x1B' => Ok(Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into())))),
                     _ => parse_event(&buffer[1..], input_available).map(|event_option| {
                         event_option.map(|event| {
@@ -146,79 +175,175 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
         return Ok(None);
     }
 
-    let input_event = match buffer[2] {
+    // Sequences that don't follow the ECMA-48 shape, so they're handled before it.
+    match buffer[2] {
         b'[' => {
-            if buffer.len() == 3 {
-                None
+            return if buffer.len() == 3 {
+                Ok(None)
             } else {
                 match buffer[3] {
                     // NOTE (@imdaveho): cannot find when this occurs;
                     // having another '[' after ESC[ not a likely scenario
-                    val @ b'A'..=b'E' => Some(Event::Key(KeyCode::F(1 + val - b'A').into())),
-                    _ => return Err(could_not_parse_event_error()),
+                    val @ b'A'..=b'E' => Ok(Some(InternalEvent::Event(Event::Key(
+                        KeyCode::F(1 + val - b'A').into(),
+                    )))),
+                    _ => Err(could_not_parse_event_error()),
                 }
-            }
+            };
         }
-        b'D' => Some(Event::Key(KeyCode::Left.into())),
-        b'C' => Some(Event::Key(KeyCode::Right.into())),
-        b'A' => Some(Event::Key(KeyCode::Up.into())),
-        b'B' => Some(Event::Key(KeyCode::Down.into())),
-        b'H' => Some(Event::Key(KeyCode::Home.into())),
-        b'F' => Some(Event::Key(KeyCode::End.into())),
-        b'Z' => Some(Event::Key(KeyEvent::new_with_kind(
-            KeyCode::BackTab,
-            KeyModifiers::SHIFT,
-            KeyEventKind::Press,
-        ))),
+        // X10 mouse: three raw bytes follow the `M`, and they aren't CSI bytes.
         b'M' => return parse_csi_normal_mouse(buffer),
-        b'<' => return parse_csi_sgr_mouse(buffer),
-        b'I' => Some(Event::FocusGained),
-        b'O' => Some(Event::FocusLost),
-        b';' => return parse_csi_modifier_key_code(buffer),
-        // P, Q, and S for compatibility with Kitty keyboard protocol,
-        // as the 1 in 'CSI 1 P' etc. must be omitted if there are no
-        // modifiers pressed:
-        // https://sw.kovidgoyal.net/kitty/keyboard-protocol/#legacy-functional-keys
-        b'P' => Some(Event::Key(KeyCode::F(1).into())),
-        b'Q' => Some(Event::Key(KeyCode::F(2).into())),
-        b'S' => Some(Event::Key(KeyCode::F(4).into())),
-        b'?' => match buffer[buffer.len() - 1] {
-            b'u' => return parse_csi_keyboard_enhancement_flags(buffer),
-            b'c' => return parse_csi_primary_device_attributes(buffer),
-            // A final byte we have no parser for still ends the sequence.
-            // Returning Ok(None) here wedges the reader and swallows later input (#1104).
-            0x40..=0x7E => return Err(could_not_parse_event_error()),
-            _ => None,
-        },
-        b'0'..=b'9' => {
-            // Numbered escape code.
-            if buffer.len() == 3 {
-                None
-            } else {
-                // The final byte of a CSI sequence can be in the range 64-126, so
-                // let's keep reading anything else.
-                let last_byte = buffer[buffer.len() - 1];
-                if !(64..=126).contains(&last_byte) {
-                    None
-                } else {
-                    #[cfg(feature = "bracketed-paste")]
-                    if buffer.starts_with(b"\x1B[200~") {
-                        return parse_csi_bracketed_paste(buffer);
-                    }
-                    match last_byte {
-                        b'M' => return parse_csi_rxvt_mouse(buffer),
-                        b'~' => return parse_csi_special_key_code(buffer),
-                        b'u' => return parse_csi_u_encoded_key_code(buffer),
-                        b'R' => return parse_csi_cursor_position(buffer),
-                        _ => return parse_csi_modifier_key_code(buffer),
-                    }
-                }
-            }
-        }
-        _ => return Err(could_not_parse_event_error()),
+        _ => {}
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    if buffer.starts_with(b"\x1B[200~") {
+        return parse_csi_bracketed_paste(buffer);
+    }
+
+    // ESC [ parameters intermediates final
+    let Some((params_end, final_index)) = csi_extent(buffer)? else {
+        return Ok(None);
     };
 
-    Ok(input_event.map(InternalEvent::Event))
+    match parse_known_csi(buffer, params_end, final_index) {
+        Ok(Some(event)) => Ok(Some(event)),
+        // A complete sequence that we have no parser for, or that our parser rejected. Waiting
+        // for more bytes here would wedge the reader and swallow later input (#1104).
+        #[cfg(feature = "unknown-sequences")]
+        _ => Ok(Some(unknown_csi(buffer, params_end, final_index))),
+        #[cfg(not(feature = "unknown-sequences"))]
+        _ => Err(could_not_parse_event_error()),
+    }
+}
+
+/// Finds where a CSI sequence's parameters end and where its final byte is, following ECMA-48:
+/// parameter bytes 0x30–0x3F, then intermediate bytes 0x20–0x2F, then one final byte 0x40–0x7E.
+///
+/// Returns `Ok(None)` if the final byte hasn't arrived yet, and an error if a byte can't be part
+/// of a CSI sequence at all.
+fn csi_extent(buffer: &[u8]) -> io::Result<Option<(usize, usize)>> {
+    let mut i = 2;
+    while i < buffer.len() && matches!(buffer[i], 0x30..=0x3F) {
+        i += 1;
+    }
+    let params_end = i;
+    while i < buffer.len() && matches!(buffer[i], 0x20..=0x2F) {
+        i += 1;
+    }
+    match buffer.get(i) {
+        None => Ok(None),
+        Some(0x40..=0x7E) if i == buffer.len() - 1 => Ok(Some((params_end, i))),
+        _ => Err(could_not_parse_event_error()),
+    }
+}
+
+/// Parses the CSI sequences crossterm has events for. `buffer` holds one complete sequence.
+fn parse_known_csi(
+    buffer: &[u8],
+    params_end: usize,
+    final_index: usize,
+) -> io::Result<Option<InternalEvent>> {
+    if params_end != final_index {
+        // None of the sequences we parse have intermediate bytes.
+        return Ok(None);
+    }
+    let final_byte = buffer[final_index];
+
+    let input_event = match buffer[2] {
+        // No parameters: the final byte follows ESC [ directly.
+        _ if params_end == 2 => match final_byte {
+            b'D' => Event::Key(KeyCode::Left.into()),
+            b'C' => Event::Key(KeyCode::Right.into()),
+            b'A' => Event::Key(KeyCode::Up.into()),
+            b'B' => Event::Key(KeyCode::Down.into()),
+            b'H' => Event::Key(KeyCode::Home.into()),
+            b'F' => Event::Key(KeyCode::End.into()),
+            b'Z' => Event::Key(KeyEvent::new_with_kind(
+                KeyCode::BackTab,
+                KeyModifiers::SHIFT,
+                KeyEventKind::Press,
+            )),
+            b'I' => Event::FocusGained,
+            b'O' => Event::FocusLost,
+            // P, Q, and S for compatibility with Kitty keyboard protocol,
+            // as the 1 in 'CSI 1 P' etc. must be omitted if there are no
+            // modifiers pressed:
+            // https://sw.kovidgoyal.net/kitty/keyboard-protocol/#legacy-functional-keys
+            b'P' => Event::Key(KeyCode::F(1).into()),
+            b'Q' => Event::Key(KeyCode::F(2).into()),
+            b'S' => Event::Key(KeyCode::F(4).into()),
+            _ => return Ok(None),
+        },
+        b'<' => match final_byte {
+            b'M' | b'm' => return parse_csi_sgr_mouse(buffer),
+            _ => return Ok(None),
+        },
+        b'?' => match final_byte {
+            b'u' => return parse_csi_keyboard_enhancement_flags(buffer),
+            b'c' => return parse_csi_primary_device_attributes(buffer),
+            _ => return Ok(None),
+        },
+        b';' => return parse_csi_modifier_key_code(buffer),
+        b'0'..=b'9' => match final_byte {
+            b'M' => return parse_csi_rxvt_mouse(buffer),
+            b'~' => return parse_csi_special_key_code(buffer),
+            b'u' => return parse_csi_u_encoded_key_code(buffer),
+            b'R' => return parse_csi_cursor_position(buffer),
+            _ => return parse_csi_modifier_key_code(buffer),
+        },
+        // `>`, `=` and `:` start sequences that crossterm has no events for, such as XTVERSION
+        // and the Secondary Device Attributes reply.
+        _ => return Ok(None),
+    };
+
+    Ok(Some(InternalEvent::Event(input_event)))
+}
+
+#[cfg(feature = "unknown-sequences")]
+fn unknown_csi(buffer: &[u8], params_end: usize, final_index: usize) -> InternalEvent {
+    // csi_extent only accepts ASCII, so these conversions can't fail.
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    InternalEvent::Event(Event::Sequence(Sequence::Csi(Csi::new(
+        text(&buffer[2..params_end]),
+        text(&buffer[params_end..final_index]),
+        buffer[final_index] as char,
+    ))))
+}
+
+/// The longest OSC, DCS or APC sequence the parser collects before giving up on it.
+#[cfg(feature = "unknown-sequences")]
+const MAX_STRING_SEQUENCE_LEN: usize = 1024 * 1024;
+
+/// Parses an OSC (`ESC ] … ST`), DCS (`ESC P … ST`) or APC (`ESC _ … ST`) sequence. ST is
+/// `ESC \`, and an OSC may also end with BEL.
+#[cfg(feature = "unknown-sequences")]
+fn parse_string_sequence(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
+    assert!(matches!(buffer, [b'\x1B', b']' | b'P' | b'_', ..]));
+
+    let len = buffer.len();
+    let last = buffer[len - 1];
+    let after_esc = len > 3 && buffer[len - 2] == b'\x1B';
+
+    let data = match last {
+        b'\\' if after_esc => &buffer[2..len - 2],
+        // ESC followed by anything but `\` cancels the sequence.
+        _ if after_esc => return Err(could_not_parse_event_error()),
+        0x07 if buffer[1] == b']' => &buffer[2..len - 1],
+        0x1B => return Ok(None),
+        // Terminal replies never contain other C0 controls, so this is a user who typed Alt+] and
+        // then a digit, say. The reader goes on to parse the control character as a key.
+        0x00..=0x1F | 0x7F => return Err(could_not_parse_event_error()),
+        _ if len > MAX_STRING_SEQUENCE_LEN => return Err(could_not_parse_event_error()),
+        _ => return Ok(None),
+    };
+
+    let sequence = match buffer[1] {
+        b']' => Sequence::Osc(data.to_vec()),
+        b'P' => Sequence::Dcs(data.to_vec()),
+        _ => Sequence::Apc(data.to_vec()),
+    };
+    Ok(Some(InternalEvent::Event(Event::Sequence(sequence))))
 }
 
 pub(crate) fn next_parsed<T>(iter: &mut dyn Iterator<Item = &str>) -> io::Result<T>
@@ -1730,6 +1855,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unknown-sequences"))]
     fn test_unrecognised_csi_private_mode_is_error_not_incomplete() {
         // DECRPM reply CSI ? 2026 ; 2 $ y — final byte ends the sequence.
         // Returning Ok(None) wedges the reader and swallows later input (#1104).
@@ -1771,6 +1897,239 @@ mod tests {
     #[case::not_a_number("x")]
     fn test_parse_csi_keyboard_enhancement_flags_rejects_malformed_reply(#[case] reply: &str) {
         // The `u` ends the sequence, so waiting for more bytes would swallow the following input.
-        assert!(parse_event(format!("\x1B[?{reply}u").as_bytes(), false).is_err());
+        let r = parse_event(format!("\x1B[?{reply}u").as_bytes(), false);
+        assert!(
+            !matches!(
+                r,
+                Ok(None) | Ok(Some(InternalEvent::KeyboardEnhancementFlags(_)))
+            ),
+            "got {r:?}"
+        );
+    }
+
+    #[test]
+    fn test_csi_with_greater_than_marker_does_not_become_keys() {
+        // XTVERSION is a DCS, but the Secondary Device Attributes reply is CSI > … c. crossterm
+        // used to give up at the `>` and read the rest as keystrokes.
+        let bytes = b"\x1B[>1;10;0c";
+        let mut buffer = Vec::new();
+        for byte in bytes {
+            buffer.push(*byte);
+            let r = parse_event(&buffer, true);
+            if buffer.len() < bytes.len() {
+                assert_eq!(r.unwrap(), None, "after {buffer:?}");
+            } else {
+                assert!(!matches!(r, Ok(Some(InternalEvent::Event(Event::Key(_))))));
+            }
+        }
+    }
+
+    #[test]
+    fn test_csi_with_invalid_byte_is_error() {
+        // A control character can't be part of a CSI sequence, so the parser stops instead of
+        // swallowing the Enter that follows.
+        assert!(parse_event(b"\x1B[12\r", true).is_err());
+    }
+
+    #[cfg(feature = "unknown-sequences")]
+    mod unknown_sequences {
+        use rstest::rstest;
+
+        use super::super::*;
+
+        fn csi(params: &str, intermediates: &str, final_byte: char) -> Option<InternalEvent> {
+            Some(InternalEvent::Event(Event::Sequence(Sequence::Csi(
+                Csi::new(params, intermediates, final_byte),
+            ))))
+        }
+
+        fn osc(data: &[u8]) -> Option<InternalEvent> {
+            Some(InternalEvent::Event(Event::Sequence(Sequence::Osc(
+                data.to_vec(),
+            ))))
+        }
+
+        fn dcs(data: &[u8]) -> Option<InternalEvent> {
+            Some(InternalEvent::Event(Event::Sequence(Sequence::Dcs(
+                data.to_vec(),
+            ))))
+        }
+
+        /// Feeds the bytes one at a time, as the reader does, and checks that nothing comes out
+        /// before the last one.
+        fn feed(bytes: &[u8]) -> io::Result<Option<InternalEvent>> {
+            for end in 1..bytes.len() {
+                assert_eq!(
+                    parse_event(&bytes[..end], true).unwrap(),
+                    None,
+                    "event after {:?}",
+                    &bytes[..end]
+                );
+            }
+            parse_event(bytes, false)
+        }
+
+        #[rstest]
+        // OSC 508 support query reply (DECRPM).
+        #[case::decrpm(b"\x1B[?2508;2$y", "?2508;2", "$", 'y')]
+        // OSC 508 messages: capabilities, demand, idle, a click and a custom action.
+        #[case::osc508_capabilities(
+            b"\x1B[?508;1;1;4;1024;10000;7y",
+            "?508;1;1;4;1024;10000;7",
+            "",
+            'y'
+        )]
+        #[case::osc508_demand(b"\x1B[?508;2y", "?508;2", "", 'y')]
+        #[case::osc508_idle(b"\x1B[?508;3y", "?508;3", "", 'y')]
+        #[case::osc508_click(b"\x1B[?508;4;0;6;1y", "?508;4;0;6;1", "", 'y')]
+        #[case::osc508_custom_action(b"\x1B[?508;4;0;5;12;3y", "?508;4;0;5;12;3", "", 'y')]
+        // Colour scheme report.
+        #[case::color_scheme(b"\x1B[?997;1n", "?997;1", "", 'n')]
+        // Secondary Device Attributes.
+        #[case::da2(b"\x1B[>1;10;0c", ">1;10;0", "", 'c')]
+        // Tertiary Device Attributes is a DCS, but some terminals answer DA3 with CSI = … c.
+        #[case::equals(b"\x1B[=1c", "=1", "", 'c')]
+        // DECRPM for an ANSI mode, and a window size report.
+        #[case::ansi_decrpm(b"\x1B[4;2$y", "4;2", "$", 'y')]
+        #[case::window_size(b"\x1B[8;24;80t", "8;24;80", "", 't')]
+        fn test_unknown_csi(
+            #[case] bytes: &[u8],
+            #[case] params: &str,
+            #[case] intermediates: &str,
+            #[case] final_byte: char,
+        ) {
+            assert_eq!(feed(bytes).unwrap(), csi(params, intermediates, final_byte));
+        }
+
+        #[test]
+        fn test_known_csi_still_parses() {
+            assert_eq!(
+                parse_event(b"\x1B[?1u", false).unwrap(),
+                Some(InternalEvent::KeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                ))
+            );
+            assert_eq!(
+                parse_event(b"\x1B[?64;1c", false).unwrap(),
+                Some(InternalEvent::PrimaryDeviceAttributes)
+            );
+            assert_eq!(
+                parse_event(b"\x1B[A", false).unwrap(),
+                Some(InternalEvent::Event(Event::Key(KeyCode::Up.into())))
+            );
+            assert_eq!(
+                parse_event(b"\x1B[20;10R", false).unwrap(),
+                Some(InternalEvent::CursorPosition(9, 19))
+            );
+            assert!(matches!(
+                parse_event(b"\x1B[<0;20;10M", false).unwrap(),
+                Some(InternalEvent::Event(Event::Mouse(_)))
+            ));
+        }
+
+        #[test]
+        fn test_unknown_final_after_known_prefix() {
+            // A numbered sequence with a final byte no key uses.
+            assert_eq!(
+                parse_event(b"\x1B[1;2X", false).unwrap(),
+                csi("1;2", "", 'X')
+            );
+            // CSI < with a final byte other than the mouse's M or m.
+            assert_eq!(parse_event(b"\x1B[<1u", false).unwrap(), csi("<1", "", 'u'));
+        }
+
+        #[rstest]
+        // OSC 508 text action, ST-terminated.
+        #[case::osc508_set_value(
+            b"\x1B]508;t=action:node=2:do=set_value;eyJ2YWx1ZSI6ImNhcmdvIHQifQ\x1B\\",
+            b"508;t=action:node=2:do=set_value;eyJ2YWx1ZSI6ImNhcmdvIHQifQ"
+        )]
+        // Background colour reply, BEL-terminated.
+        #[case::osc11_bel(b"\x1B]11;rgb:1e1e/1e1e/2e2e\x07", b"11;rgb:1e1e/1e1e/2e2e")]
+        // UTF-8 survives.
+        #[case::osc2_utf8("\x1B]2;h\u{e9}llo\x1B\\".as_bytes(), "2;h\u{e9}llo".as_bytes())]
+        fn test_osc(#[case] bytes: &[u8], #[case] data: &[u8]) {
+            assert_eq!(feed(bytes).unwrap(), osc(data));
+        }
+
+        #[rstest]
+        // DECRQSS reply for SGR.
+        #[case::decrqss(b"\x1BP1$r0m\x1B\\", b"1$r0m")]
+        // XTVERSION.
+        #[case::xtversion(b"\x1BP>|ghostty 1.2.0\x1B\\", b">|ghostty 1.2.0")]
+        // XTGETTCAP.
+        #[case::xtgettcap(b"\x1BP1+r524742=382F382F38\x1B\\", b"1+r524742=382F382F38")]
+        fn test_dcs(#[case] bytes: &[u8], #[case] data: &[u8]) {
+            assert_eq!(feed(bytes).unwrap(), dcs(data));
+        }
+
+        #[test]
+        fn test_apc() {
+            // kitty graphics protocol reply (#834).
+            assert_eq!(
+                feed(b"\x1B_Gi=31;OK\x1B\\").unwrap(),
+                Some(InternalEvent::Event(Event::Sequence(Sequence::Apc(
+                    b"Gi=31;OK".to_vec()
+                ))))
+            );
+            // Alt+_ on its own is still a key.
+            assert!(matches!(
+                parse_event(b"\x1B_", false).unwrap(),
+                Some(InternalEvent::Event(Event::Key(_)))
+            ));
+        }
+
+        #[test]
+        fn test_alt_bracket_and_alt_shift_p_still_work() {
+            // When `ESC ]` or `ESC P` is all there is, it's a key.
+            assert_eq!(
+                parse_event(b"\x1B]", false).unwrap(),
+                Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                    KeyCode::Char(']'),
+                    KeyModifiers::ALT
+                ))))
+            );
+            assert_eq!(
+                parse_event(b"\x1BP", false).unwrap(),
+                Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                    KeyCode::Char('P'),
+                    KeyModifiers::ALT | KeyModifiers::SHIFT
+                ))))
+            );
+            // With more input in the same read, the parser waits for the next byte, and only a
+            // parameter byte makes it a sequence.
+            assert_eq!(parse_event(b"\x1B]", true).unwrap(), None);
+            assert!(matches!(
+                parse_event(b"\x1B]x", true).unwrap(),
+                Some(InternalEvent::Event(Event::Key(_)))
+            ));
+        }
+
+        #[test]
+        fn test_string_sequence_gives_up_on_control_characters() {
+            // Alt+] then 1 then Enter: the Enter ends the would-be OSC instead of being
+            // swallowed until a terminator turns up.
+            assert_eq!(parse_event(b"\x1B]1", true).unwrap(), None);
+            assert!(parse_event(b"\x1B]1\r", true).is_err());
+            // ESC followed by anything but `\` cancels it too.
+            assert_eq!(parse_event(b"\x1BP1$r\x1B", true).unwrap(), None);
+            assert!(parse_event(b"\x1BP1$r\x1B[", true).is_err());
+        }
+
+        #[test]
+        fn test_sequence_round_trips_to_bytes() {
+            for bytes in [
+                &b"\x1B[?2508;2$y"[..],
+                b"\x1B]508;t=action:node=2:do=set_value;eyJ9\x1B\\",
+                b"\x1BP1$r0m\x1B\\",
+            ] {
+                let Some(InternalEvent::Event(Event::Sequence(sequence))) =
+                    parse_event(bytes, false).unwrap()
+                else {
+                    panic!("no sequence for {bytes:?}");
+                };
+                assert_eq!(sequence.to_bytes(), bytes);
+            }
+        }
     }
 }
