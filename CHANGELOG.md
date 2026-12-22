@@ -44,6 +44,9 @@
 
 ## Fixed 🐛
 
+- Fix CSI sequences that start with `>` or `=`, such as Secondary Device Attributes replies, being
+  read as keystrokes on Unix, and a CSI sequence with a byte that can't belong to one swallowing the
+  input after it. A key press that cuts a sequence short, such as Enter or Ctrl+C, is now read.
 - Fix Shift+F1 to Shift+F12 and Shift+Delete being dropped on Unix in iTerm2 when
   `KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS` is enabled.
 - Fix `event::poll` failing with `EINVAL` on macOS when given a very long timeout, such as

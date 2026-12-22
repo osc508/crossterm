@@ -6,7 +6,10 @@ use signal_hook_mio::v1_0::Signals;
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
 use crate::event::{
-    Event, internal::InternalEvent, source::EventSource, sys::unix::parse::parse_event,
+    Event,
+    internal::InternalEvent,
+    source::EventSource,
+    sys::unix::parse::{keep_interrupting_input, parse_event},
     timeout::PollTimeout,
 };
 use crate::terminal::sys::file_descriptor::{FileDesc, tty_fd};
@@ -197,7 +200,11 @@ impl Parser {
 
             self.buffer.push(*byte);
 
-            match parse_event(&self.buffer, more) {
+            let mut event = parse_event(&self.buffer, more);
+            if event.is_err() && keep_interrupting_input(&mut self.buffer) {
+                event = parse_event(&self.buffer, more);
+            }
+            match event {
                 Ok(Some(ie)) => {
                     self.internal_events.push_back(ie);
                     self.buffer.clear();
@@ -222,5 +229,35 @@ impl Iterator for Parser {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.internal_events.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn events(bytes: &[u8]) -> Vec<InternalEvent> {
+        let mut parser = Parser::default();
+        parser.advance(bytes, false);
+        parser.collect()
+    }
+
+    fn key(event: impl Into<KeyEvent>) -> InternalEvent {
+        InternalEvent::Event(Event::Key(event.into()))
+    }
+
+    #[rstest]
+    #[case::enter(b"\x1B[12\r", KeyCode::Enter.into())]
+    #[case::ctrl_c(
+        b"\x1B[12\x03",
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+    )]
+    #[case::escape(b"\x1B[12\x1B", KeyCode::Esc.into())]
+    #[case::arrow(b"\x1B[12\x1B[A", KeyCode::Up.into())]
+    fn test_key_that_cuts_a_csi_short_is_read(#[case] bytes: &[u8], #[case] expected: KeyEvent) {
+        assert_eq!(events(bytes), [key(expected)]);
     }
 }
