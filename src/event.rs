@@ -373,8 +373,7 @@ pub enum Event {
     /// **Note** that resize events can occur in batches.
     Resize(u16, u16),
     /// A complete CSI, OSC, DCS or APC sequence that crossterm has no event of its own for, such as
-    /// a reply to a query the program sent. Only emitted with the `unknown-sequences` feature,
-    /// and only on Unix.
+    /// a reply to a query the program sent. Only emitted with the `unknown-sequences` feature.
     #[cfg(feature = "unknown-sequences")]
     Sequence(Sequence),
 }

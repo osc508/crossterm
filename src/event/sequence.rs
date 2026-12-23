@@ -7,7 +7,9 @@
 /// [`Event::Sequence`](crate::event::Event::Sequence), so it is never turned into keystrokes and
 /// the program can read the reply itself.
 ///
-/// Only emitted on Unix, with the `unknown-sequences` feature.
+/// Only emitted with the `unknown-sequences` feature. On Windows the console turns the sequences it
+/// knows into input events of its own, so any sequence that reaches crossterm arrives as one of
+/// these.
 ///
 /// # Examples
 ///
@@ -109,9 +111,169 @@ impl Sequence {
     }
 }
 
+/// Finds sequences in the characters that a Windows console passes on from the terminal one at a
+/// time. Unlike Unix's bytes these are never mixed up with keys, which have a virtual key code, so
+/// `ESC ]` is always the start of a sequence and never Alt+].
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(crate) struct Collector {
+    /// The sequence so far, in UTF-16.
+    units: Vec<u16>,
+}
+
+/// What a [`Collector`] makes of a character.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Collected {
+    /// It continues or starts a sequence.
+    Pending,
+    /// It ends a sequence.
+    Complete(Sequence),
+    /// It isn't part of a sequence, and neither is anything collected before it.
+    Rejected,
+}
+
+#[cfg(any(windows, test))]
+impl Collector {
+    /// The longest sequence to collect before giving up on it.
+    const MAX_LEN: usize = 1024 * 1024;
+
+    /// Forgets the sequence so far.
+    pub(crate) fn clear(&mut self) {
+        self.units.clear();
+    }
+
+    /// Takes the next character, a UTF-16 code unit.
+    pub(crate) fn push(&mut self, unit: u16) -> Collected {
+        let collected = self.collect(unit);
+        if collected != Collected::Pending {
+            self.clear();
+        }
+        collected
+    }
+
+    fn collect(&mut self, unit: u16) -> Collected {
+        const ESC: u16 = 0x1B;
+        const BEL: u16 = 0x07;
+
+        self.units.push(unit);
+        let units = &self.units[..];
+        let kind = match units {
+            [ESC] => return Collected::Pending,
+            [ESC, kind, ..] => u8::try_from(*kind).unwrap_or_default(),
+            _ => return Collected::Rejected,
+        };
+        let is_first = units.len() == 2;
+        let body = &units[2..];
+        match kind {
+            _ if units.len() > Self::MAX_LEN => Collected::Rejected,
+            b'[' | b']' | b'P' | b'_' if is_first => Collected::Pending,
+            b'[' => Self::csi(body),
+            b']' | b'P' | b'_' => {
+                let data = match body {
+                    [data @ .., ESC, 0x5C] => data,
+                    [data @ .., BEL] if kind == b']' => data,
+                    [.., ESC] => return Collected::Pending,
+                    [.., ESC, _] | [.., 0x00..=0x1F | 0x7F] => return Collected::Rejected,
+                    _ => return Collected::Pending,
+                };
+                let data = String::from_utf16_lossy(data).into_bytes();
+                Collected::Complete(match kind {
+                    b']' => Sequence::Osc(data),
+                    b'P' => Sequence::Dcs(data),
+                    _ => Sequence::Apc(data),
+                })
+            }
+            _ => Collected::Rejected,
+        }
+    }
+
+    /// Parses what follows `ESC [`: parameters, intermediates and one final byte (ECMA-48).
+    fn csi(body: &[u16]) -> Collected {
+        let params = body.iter().take_while(|c| matches!(c, 0x30..=0x3F)).count();
+        let rest = &body[params..];
+        let intermediates = rest.iter().take_while(|c| matches!(c, 0x20..=0x2F)).count();
+        match rest[intermediates..] {
+            [] => Collected::Pending,
+            [last @ 0x40..=0x7E] => Collected::Complete(Sequence::Csi(Csi::new(
+                String::from_utf16_lossy(&body[..params]),
+                String::from_utf16_lossy(&rest[..intermediates]),
+                char::from(last as u8),
+            ))),
+            _ => Collected::Rejected,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a collector makes of each character that isn't in the middle of a sequence.
+    fn collect(input: &str) -> Vec<Collected> {
+        let mut collector = Collector::default();
+        input
+            .encode_utf16()
+            .map(|unit| collector.push(unit))
+            .filter(|collected| *collected != Collected::Pending)
+            .collect()
+    }
+
+    #[test]
+    fn test_collects_sequences() {
+        assert_eq!(
+            collect(
+                "\x1B[?2508;2$y\x1B]508;t=a;é👋\x1B\\\x1B]11;x\x07\x1BP1$r0m\x1B\\\x1B_G\x1B\\\x1B[A"
+            ),
+            [
+                Sequence::Csi(Csi::new("?2508;2", "$", 'y')),
+                Sequence::Osc("508;t=a;é👋".into()),
+                Sequence::Osc(b"11;x".to_vec()),
+                Sequence::Dcs(b"1$r0m".to_vec()),
+                Sequence::Apc(b"G".to_vec()),
+                Sequence::Csi(Csi::new("", "", 'A')),
+            ]
+            .map(Collected::Complete)
+        );
+    }
+
+    #[test]
+    fn test_waits_for_the_rest_of_a_sequence() {
+        for input in [
+            "\x1B",
+            "\x1B[",
+            "\x1B[?25",
+            "\x1B[1 ",
+            "\x1B]508;",
+            "\x1B]508;a\x1B",
+        ] {
+            assert_eq!(collect(input), [], "{input:?}");
+        }
+    }
+
+    #[test]
+    fn test_rejects_what_cant_be_a_sequence() {
+        for input in [
+            "a",
+            "\x1Ba",
+            "\x1B\x1B",
+            "\x1B[1\r",
+            "\x1B[é",
+            "\x1B]1\r",
+            "\x1BP1\x07",
+            "\x1B]1\x1Bx",
+        ] {
+            assert_eq!(
+                collect(input).last(),
+                Some(&Collected::Rejected),
+                "{input:?}"
+            );
+            assert_eq!(
+                collect(&format!("{input}\x1B[A")).len(),
+                collect(input).len() + 1
+            );
+        }
+    }
 
     #[test]
     fn test_numeric_params() {
